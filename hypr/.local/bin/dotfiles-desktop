@@ -1,0 +1,147 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+config_home=${XDG_CONFIG_HOME:-"$HOME/.config"}
+
+shell_ipc() {
+    command -v quickshell >/dev/null &&
+        quickshell --path "$config_home/quickshell/dotfiles" ipc call desktop "$@" >/dev/null 2>&1
+}
+
+lock() {
+    local lock_theme="$config_home/dotfiles-theme-active/hyprlock-colors.conf"
+    if [[ -r $lock_theme ]]; then
+        export DOTFILES_LOCK_COLORS="$lock_theme"
+        exec flock -n "${XDG_RUNTIME_DIR:?}/dotfiles-lock" hyprlock -c "$config_home/hypr/standalone/hyprlock-themed.conf"
+    fi
+    exec flock -n "${XDG_RUNTIME_DIR:?}/dotfiles-lock" hyprlock -c "$config_home/hypr/standalone/hyprlock.conf"
+}
+
+menu() {
+    local choice
+    shell_ipc menu "${1:-root}" && return
+    if [[ ${1:-root} != system ]]; then
+        exec fuzzel
+    fi
+    choice=$(printf '%s\n' 'Bloquear' 'Suspender' 'Encerrar sessão' 'Reiniciar' 'Desligar' | fuzzel --dmenu --prompt 'Sistema › ') || return 0
+    case "$choice" in
+        Bloquear) lock ;;
+        Suspender) systemctl suspend ;;
+        'Encerrar sessão') uwsm stop ;;
+        Reiniciar) systemctl reboot ;;
+        Desligar) systemctl poweroff ;;
+    esac
+}
+
+menu_capabilities() {
+    if [[ -x $HOME/.local/bin/dotfiles-theme ]]; then
+        printf '%s\n' themes
+        if command -v zenity >/dev/null; then
+            printf '%s\n' wallpaper
+        fi
+    fi
+    if [[ -x $HOME/.local/bin/dotfiles-apps ]]; then
+        printf '%s\n' defaults
+    fi
+    if command -v rofimoji >/dev/null; then
+        printf '%s\n' emoji
+    fi
+    if command -v satty >/dev/null; then
+        printf '%s\n' screenshot-edit
+    fi
+    if command -v tesseract >/dev/null; then
+        printf '%s\n' screenshot-text
+    fi
+    if command -v zbarimg >/dev/null; then
+        printf '%s\n' screenshot-qr
+    fi
+}
+
+browser() {
+    local desktop_id
+    desktop_id=$(xdg-settings get default-web-browser || true)
+    if [[ -n $desktop_id ]]; then
+        exec uwsm app -- "$desktop_id"
+    fi
+    exec fuzzel
+}
+
+screenshot() {
+    local mode=${1:-smart} destination=${2:-both}
+    case "$destination" in
+        both|copy|save|edit) ;;
+        *) printf '%s\n' 'Destino inválido: use both, copy, save ou edit.' >&2; return 2 ;;
+    esac
+    if [[ $mode == smart ]] && command -v magick >/dev/null &&
+        shell_ipc capture "$destination"; then
+        return
+    fi
+    exec "$HOME/.local/bin/dotfiles-capture" capture "$mode" "$destination"
+}
+
+record() {
+    if systemctl --user is-active --quiet dotfiles-recording.service; then
+        systemctl --user stop dotfiles-recording.service
+        notify-send --app-name Gravação 'Gravação encerrada' 'Confira a pasta Screencasts em Vídeos.'
+    else
+        systemctl --user start dotfiles-recording.service
+    fi
+}
+
+record_run() {
+    local videos directory
+    videos=$(xdg-user-dir VIDEOS)
+    directory="${videos:-$HOME/Videos}/Screencasts"
+    mkdir -p -- "$directory"
+    exec gpu-screen-recorder -w portal -restore-portal-session no -f 60 -a default_output \
+        -o "$directory/Gravação-$(date +%F_%H-%M-%S).mp4"
+}
+
+clipboard() {
+    local choice
+    shell_ipc clipboard && return
+    choice=$(cliphist list | fuzzel --dmenu --prompt 'Clipboard › ') || return 0
+    [[ -n $choice ]] && printf '%s\n' "$choice" | cliphist decode | wl-copy
+}
+
+brightness() {
+    local operation=${1:-get} output value
+    output=${2:-$(hyprctl -j monitors | jq -er '.[] | select(.focused).name')}
+    value=$("$HOME/.local/bin/dotfiles-monitor-brightness" "$operation" "$output" "${3:-}") || return
+    [[ $value =~ ^[0-9]+$ ]] || return 1
+    printf '%s\n' "$value"
+    if [[ $operation != get ]]; then
+        shell_ipc brightness "$value" "$output" || true
+    fi
+}
+
+case "${1:-}" in
+    menu) menu "${2:-root}" ;;
+    menu-capabilities) menu_capabilities ;;
+    panel) shell_ipc panel "${2:?informe um painel}" ;;
+    toggle-bar) shell_ipc toggleBar ;;
+    browser) browser ;;
+    config) exec uwsm app -- xdg-open "$config_home" ;;
+    lock) lock ;;
+    clipboard) clipboard ;;
+    emoji)
+        if command -v rofimoji >/dev/null; then
+            exec rofimoji --selector fuzzel --clipboarder wl-copy --action copy
+        fi
+        notify-send 'Seletor de emojis' 'Instale o pacote rofimoji.'
+        ;;
+    screenshot) screenshot "${2:-smart}" "${3:-both}" ;;
+    record) record ;;
+    record-run) record_run ;;
+    brightness) brightness "${2:-get}" "${3:-}" "${4:-}" ;;
+    bindings)
+        hyprctl -j binds | jq -r '.[] | select(.description != "") |
+            [([if .modmask >= 64 then "Super" else empty end,
+               if (.modmask % 16) >= 8 then "Alt" else empty end,
+               if (.modmask % 8) >= 4 then "Ctrl" else empty end,
+               if (.modmask % 2) == 1 then "Shift" else empty end,
+               (if .key != "" then .key else "code:" + (.keycode | tostring) end)] | join("+")), .description] | join("   ")' |
+            fuzzel --dmenu --prompt 'Atalhos › ' >/dev/null
+        ;;
+    *) printf '%s\n' 'Uso: dotfiles-desktop {menu|panel|toggle-bar|browser|config|lock|clipboard|emoji|screenshot|record|brightness|bindings}' >&2; exit 2 ;;
+esac

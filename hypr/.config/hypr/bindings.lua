@@ -83,3 +83,11 @@ o.bind("SUPER + CTRL + SHIFT + comma", "Move window to previous monitor", hl.dsp
 o.bind("SUPER + CTRL + SHIFT + period", "Move window to next monitor", hl.dsp.window.move({ monitor = "+1" }))
 o.bind("SUPER + ALT + SHIFT + comma", "Move workspace to previous monitor", hl.dsp.workspace.move({ monitor = "-1" }))
 o.bind("SUPER + ALT + SHIFT + period", "Move workspace to next monitor", hl.dsp.workspace.move({ monitor = "+1" }))
+
+local config_home = os.getenv("XDG_CONFIG_HOME") or (os.getenv("HOME") .. "/.config")
+local overrides = config_home .. "/hypr/bindings-local.lua"
+local file = io.open(overrides, "r")
+if file then
+  file:close()
+  dofile(overrides)
+end

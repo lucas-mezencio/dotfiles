@@ -1,5 +1,6 @@
 # Dynamic theme colors
 config-file = ?"~/.config/omarchy/current/theme/ghostty.conf"
+config-file = ?../dotfiles-theme-active/ghostty.conf
 
 # Font
 font-family = "JetBrainsMono Nerd Font"

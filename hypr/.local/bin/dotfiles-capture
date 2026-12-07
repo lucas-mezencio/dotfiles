@@ -1,0 +1,370 @@
+#!/usr/bin/env python3
+"""Capture and process screenshots for the standalone desktop."""
+
+import argparse
+from collections import Counter, defaultdict
+import fcntl
+import json
+import os
+from pathlib import Path
+import re
+import shutil
+import struct
+import subprocess
+import sys
+import tempfile
+import time
+
+
+def run(*command, **options):
+    return subprocess.run(command, check=True, **options)
+
+
+def hypr_json(command):
+    return json.loads(run("hyprctl", "-j", command, stdout=subprocess.PIPE).stdout)
+
+
+def window_boxes(monitors, windows):
+    active = {
+        monitor.get(kind, {}).get("id")
+        for monitor in monitors
+        for kind in ("activeWorkspace", "specialWorkspace")
+    } - {None, 0}
+    for window in windows:
+        x, y = window["at"]
+        width, height = window["size"]
+        if (window.get("mapped") and not window.get("hidden") and width > 0 and height > 0
+                and (window["workspace"]["id"] in active or window.get("pinned"))):
+            yield [x, y, width, height]
+
+
+def grim_args(mode):
+    if mode == "fullscreen":
+        return []
+    if mode == "monitor":
+        return ["-o", next(monitor["name"] for monitor in hypr_json("monitors") if monitor["focused"])]
+    if mode == "active":
+        window = hypr_json("activewindow")
+        if not window:
+            raise ValueError("Nenhuma janela está em foco.")
+        x, y = window["at"]
+        width, height = window["size"]
+        return ["-g", f"{x},{y} {width}x{height}"]
+
+    rectangles = ""
+    if mode in ("smart", "windows"):
+        rectangles = "".join(
+            f"{x},{y} {width}x{height}\n"
+            for x, y, width, height in window_boxes(hypr_json("monitors"), hypr_json("clients"))
+        )
+    options = ["-r"] if mode == "windows" else ["-o"] if mode == "smart" else []
+    if mode == "windows" and not rectangles:
+        raise ValueError("Não há janelas visíveis para capturar.")
+    picker = subprocess.run(["slurp", *options], input=rectangles, text=True, stdout=subprocess.PIPE)
+    if picker.returncode or not picker.stdout.strip():
+        return None
+    return ["-g", picker.stdout.strip()]
+
+
+def clipboard(path, mime):
+    with path.open("rb") as data:
+        run("wl-copy", "--type", mime, stdin=data)
+
+
+def pictures():
+    directory = run("xdg-user-dir", "PICTURES", text=True, stdout=subprocess.PIPE).stdout.strip()
+    return Path(directory or (Path.home() / "Pictures")) / "Screenshots"
+
+
+def notification(title, body):
+    if shutil.which("notify-send"):
+        subprocess.run(["notify-send", "--app-name=Captura", title, body], check=False)
+
+
+def edit(image, destination):
+    run("satty", "--filename", str(image), "--output-filename", str(destination),
+        "--copy-command", "wl-copy")
+
+
+def notify_saved(image, copied):
+    if not shutil.which("notify-send"):
+        return
+    args = ["notify-send", "--app-name=Captura", f"--icon={image}", "--expire-time=10000",
+            "--action=open=Abrir"]
+    if shutil.which("satty"):
+        args.append("--action=edit=Editar")
+    args += ["Captura salva e copiada" if copied else "Captura salva", str(image)]
+    action = subprocess.run(args, text=True, stdout=subprocess.PIPE, check=False).stdout.strip()
+    if action == "open":
+        run("xdg-open", str(image))
+    elif action == "edit":
+        edit(image, image.with_stem(f"{image.stem}-editada"))
+
+
+def save_image(image, destination):
+    if destination == "copy":
+        clipboard(image, "image/png")
+        notification("Captura copiada", "")
+        return
+    directory = pictures()
+    directory.mkdir(parents=True, exist_ok=True)
+    if destination == "edit":
+        output = directory / f"Captura-editada-{time.strftime('%F_%H-%M-%S')}.png"
+        edit(image, output)
+        return
+    with tempfile.NamedTemporaryFile(
+        dir=directory, prefix=f"Captura-{time.strftime('%F_%H-%M-%S')}-", suffix=".png", delete=False
+    ) as target:
+        shot = Path(target.name)
+        try:
+            with image.open("rb") as source:
+                shutil.copyfileobj(source, target)
+        except OSError:
+            shot.unlink(missing_ok=True)
+            raise
+    copied = False
+    if destination == "both":
+        try:
+            clipboard(shot, "image/png")
+            copied = True
+        except (OSError, subprocess.SubprocessError):
+            print(f"Captura salva em {shot}. Não foi possível copiar.", file=sys.stderr)
+    subprocess.Popen(
+        [sys.executable, __file__, "notify-saved", str(shot), str(int(copied))],
+        stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+        start_new_session=True,
+    )
+
+
+def extract(image, mode):
+    if mode == "text":
+        command = ["tesseract", str(image), "stdout", "-l", os.environ.get("DOTFILES_OCR_LANG", "eng")]
+    else:
+        command = ["zbarimg", "--quiet", "--raw", "--nodbus", "-Sdisable", "-Sqrcode.enable", str(image)]
+    result = subprocess.run(command, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    if (mode == "qr" and result.returncode == 4) or (result.returncode == 0 and not result.stdout.strip()):
+        notification("Captura", "Nenhum texto encontrado." if mode == "text" else "Nenhum QR code encontrado.")
+        return
+    if result.returncode:
+        raise ValueError(result.stderr.decode(errors="replace").strip() or "Falhou ao ler a imagem.")
+    run("wl-copy", "--type", "text/plain;charset=utf-8", input=result.stdout)
+    notification("Texto copiado" if mode == "text" else "QR code copiado", "")
+
+
+def capture(mode, destination):
+    if mode == "scroll":
+        capture_scroll(destination)
+        return
+    args = grim_args(mode)
+    if args is None:
+        return
+    with tempfile.TemporaryDirectory(prefix="dotfiles-shot-") as directory:
+        image = Path(directory) / "image.png"
+        run("grim", *args, str(image))
+        if mode in ("text", "qr"):
+            extract(image, mode)
+        else:
+            save_image(image, destination)
+
+
+def runtime_directory():
+    directory = Path(os.environ["XDG_RUNTIME_DIR"]) / "dotfiles-capture"
+    directory.mkdir(mode=0o700, exist_ok=True)
+    return directory
+
+
+def prepare(output):
+    monitor = next(monitor for monitor in hypr_json("monitors") if monitor["name"] == output)
+    boxes = [
+        [x - monitor["x"], y - monitor["y"], w, h]
+        for x, y, w, h in window_boxes([monitor], hypr_json("clients"))
+    ]
+    runtime = runtime_directory()
+    directory = Path(tempfile.mkdtemp(prefix="shot-", dir=runtime))
+    image = directory / "screen.png"
+    try:
+        run("grim", "-o", output, str(image))
+        print(json.dumps({"image": str(image), "windows": boxes}))
+    except (OSError, subprocess.SubprocessError):
+        shutil.rmtree(directory, ignore_errors=True)
+        raise
+
+
+def validate_snapshot(value):
+    directory = runtime_directory().resolve()
+    image = Path(value).resolve(strict=True)
+    if (image.name != "screen.png" or image.parent.parent != directory
+            or not re.fullmatch(r"shot-[a-z0-9_]+", image.parent.name)):
+        raise ValueError("Prévia de captura inválida.")
+    return image
+
+
+def png_size(path):
+    with path.open("rb") as image:
+        header = image.read(24)
+    if len(header) != 24 or not header.startswith(b"\x89PNG\r\n\x1a\n"):
+        raise ValueError("A captura original não é um PNG válido.")
+    return struct.unpack(">II", header[16:24])
+
+
+def crop(snapshot, geometry):
+    x, y, width, height, viewport_width, viewport_height = geometry
+    if viewport_width <= 0 or viewport_height <= 0 or width <= 0 or height <= 0:
+        raise ValueError("Seleção vazia.")
+    pixel_width, pixel_height = png_size(snapshot)
+    left, right = (min(pixel_width, max(0, round(value * pixel_width / viewport_width)))
+                   for value in (x, x + width))
+    top, bottom = (min(pixel_height, max(0, round(value * pixel_height / viewport_height)))
+                   for value in (y, y + height))
+    if right <= left or bottom <= top:
+        raise ValueError("Seleção fora do monitor.")
+    if (left, top, right, bottom) == (0, 0, pixel_width, pixel_height):
+        return snapshot
+    result = snapshot.with_name("selection.png")
+    run("magick", str(snapshot), "-crop", f"{right-left}x{bottom-top}+{left}+{top}",
+        "+repage", str(result))
+    return result
+
+
+def scanlines(image, height):
+    columns = 48
+    data = run("magick", str(image), "-alpha", "off", "-colorspace", "Gray",
+               "-scale", f"{columns}x{height}!", "-depth", "8", "gray:-",
+               stdout=subprocess.PIPE).stdout
+    if len(data) != columns * height:
+        raise ValueError("A imagem mudou de tamanho durante a captura.")
+    return [data[index:index + columns] for index in range(0, len(data), columns)]
+
+
+def scroll_offset(previous, frame):
+    # Match rows with visible content. Uniform rows and tied shifts cannot
+    # establish that the viewport actually moved.
+    if previous == frame:
+        return 0
+    minimum = max(32, len(frame) // 3)
+    limit = len(frame) - minimum
+    prior = defaultdict(list)
+    for y, row in enumerate(previous):
+        if max(row) - min(row) >= 6:
+            prior[row].append(y)
+    anchors = [(y, row) for y, row in enumerate(frame) if row in prior and len(prior[row]) <= 12]
+    votes = Counter(
+        old_y - y
+        for y, row in anchors[::max(1, len(anchors) // 72)]
+        for old_y in prior[row]
+        if 0 <= old_y - y <= limit
+    )
+    scores = []
+    for offset, count in votes.most_common(8):
+        if count < 4:
+            continue
+        pairs = list(zip(previous[offset:], frame))
+        content_pairs = [(a, b) for a, b in pairs if max(a) - min(a) >= 6 or max(b) - min(b) >= 6]
+        if len(content_pairs) >= 12:
+            scores.append((sum(a == b for a, b in content_pairs) / len(content_pairs), offset))
+    scores.sort(reverse=True)
+    if not scores or scores[0][0] < 0.78 or (len(scores) > 1 and scores[0][0] - scores[1][0] < 0.06):
+        return None
+    return scores[0][1]
+
+
+def capture_scroll(destination):
+    runtime = runtime_directory()
+    stop = runtime / "scroll.stop"
+    with (runtime / "scroll.lock").open("a") as lock:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            stop.touch()
+            return
+        stop.unlink(missing_ok=True)
+        try:
+            collect_scroll_frames(destination, stop)
+        finally:
+            stop.unlink(missing_ok=True)
+
+
+def collect_scroll_frames(destination, stop):
+    args = grim_args("region")
+    if args is None or stop.exists():
+        return
+    print("Role para baixo devagar e acione a captura com rolagem novamente para finalizar.", file=sys.stderr)
+    with tempfile.TemporaryDirectory(prefix="scroll-", dir=stop.parent) as temporary:
+        directory = Path(temporary)
+        first = directory / "first.png"
+        frame = directory / "frame.png"
+        run("grim", *args, str(first))
+        width, height = png_size(first)
+        if height < 48:
+            raise ValueError("Selecione uma área com pelo menos 48 pixels de altura.")
+        previous = scanlines(first, height)
+        sections = [first]
+        assembled_height = height
+        deadline = time.monotonic() + 90
+        # Bound the final image memory and number of PNG fragments.
+        while not stop.exists() and time.monotonic() < deadline and len(sections) < 100:
+            time.sleep(0.22)
+            if stop.exists():
+                break
+            run("grim", *args, str(frame))
+            if png_size(frame) != (width, height):
+                break
+            current = scanlines(frame, height)
+            offset = scroll_offset(previous, current)
+            if not offset:
+                continue
+            if (assembled_height + offset) * width > 24_000_000:
+                break
+            tail = directory / f"tail-{len(sections)}.png"
+            run("magick", str(frame), "-crop", f"{width}x{offset}+0+{height-offset}", "+repage", str(tail))
+            sections.append(tail)
+            assembled_height += offset
+            previous = current
+        if len(sections) == 1:
+            raise ValueError("Não foi possível identificar rolagem. Selecione só o conteúdo que se move e role mais devagar.")
+        stitched = directory / "scroll.png"
+        run("magick", *map(str, sections), "-append", str(stitched))
+        save_image(stitched, destination)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    commands = parser.add_subparsers(dest="command", required=True)
+    take = commands.add_parser("capture")
+    take.add_argument("mode", choices=("smart", "region", "windows", "active", "monitor", "fullscreen", "text", "qr", "scroll"))
+    take.add_argument("destination", nargs="?", default="both", choices=("both", "copy", "save", "edit"))
+    stage = commands.add_parser("prepare")
+    stage.add_argument("output")
+    finish = commands.add_parser("finish")
+    finish.add_argument("image")
+    finish.add_argument("destination", choices=("both", "copy", "save", "edit"))
+    finish.add_argument("geometry", type=float, nargs=6)
+    cancel = commands.add_parser("cancel")
+    cancel.add_argument("image")
+    show = commands.add_parser("notify-saved")
+    show.add_argument("image", type=Path)
+    show.add_argument("copied", choices=("0", "1"))
+    args = parser.parse_args()
+    try:
+        if args.command == "capture":
+            capture(args.mode, args.destination)
+        elif args.command == "prepare":
+            prepare(args.output)
+        elif args.command == "notify-saved":
+            notify_saved(args.image, args.copied == "1")
+        else:
+            image = validate_snapshot(args.image)
+            try:
+                if args.command == "finish":
+                    save_image(crop(image, args.geometry), args.destination)
+            finally:
+                shutil.rmtree(image.parent, ignore_errors=True)
+    except (OSError, ValueError, KeyError, StopIteration, subprocess.SubprocessError) as error:
+        message = str(error) or "Não foi possível preparar a captura."
+        if args.command != "notify-saved":
+            notification("Falha na captura", message)
+        parser.exit(1, f"{parser.prog}: {message}\n")
+
+
+if __name__ == "__main__":
+    main()

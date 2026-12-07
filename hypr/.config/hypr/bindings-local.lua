@@ -1,0 +1,3 @@
+-- Ajustes pessoais compartilhados pela sessão atual e pela sessão independente.
+-- Para trocar um atalho, use hl.unbind antes do novo hl.bind. Prefira a API
+-- nativa hl.* para que a regra funcione nos dois perfis.

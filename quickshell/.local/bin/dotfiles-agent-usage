@@ -1,0 +1,69 @@
+#!/usr/bin/env python3
+"""Collect normalized usage from configured local agent readers."""
+
+import json
+import os
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+
+def configured_readers():
+    fallback = [{"name": "Codex", "command": [str(Path(__file__).with_name("dotfiles-codex-usage"))]}]
+    config_dir = Path(os.environ.get("XDG_CONFIG_HOME") or Path.home() / ".config")
+    config = config_dir / "dotfiles/agent-usage.json"
+    try:
+        readers = json.loads(config.read_text())
+        if not isinstance(readers, list):
+            raise ValueError("expected a list of readers")
+        return readers
+    except FileNotFoundError:
+        return fallback
+    except (OSError, ValueError) as error:
+        print(f"{config}: {error}", file=sys.stderr)
+        return fallback
+
+
+def snapshot_from(reader):
+    if not isinstance(reader, dict):
+        return None
+    name, command = reader.get("name"), reader.get("command")
+    if (not isinstance(name, str) or not name.strip() or not isinstance(command, list)
+            or not command or not all(isinstance(argument, str) for argument in command)):
+        return None
+    command = [os.path.expanduser(command[0]), *command[1:]]
+    try:
+        process = subprocess.run(command, capture_output=True, check=True, timeout=3)
+        snapshot = json.loads(process.stdout)
+    except (OSError, ValueError, subprocess.SubprocessError):
+        return None
+    if not isinstance(snapshot, dict):
+        return None
+
+    tokens = snapshot.get("sessionTokens")
+    if type(tokens) is not int or not 0 <= tokens <= 2**53 - 1:
+        tokens = None
+    windows = snapshot.get("windows", [])
+    now = time.time()
+    active = []
+    for window in windows if isinstance(windows, list) else []:
+        if not isinstance(window, dict):
+            continue
+        percent, minutes, reset = (window.get(key) for key in ("percent", "minutes", "reset"))
+        if (type(percent) in (int, float) and 0 <= percent <= 100
+                and type(minutes) is int and 0 < minutes <= 2**31 - 1
+                and type(reset) is int and now < reset <= 2**53 // 1000):
+            active.append({"percent": percent, "minutes": minutes, "reset": reset})
+    if tokens is None and not active:
+        return None
+
+    updated = snapshot.get("limitsUpdated")
+    if type(updated) not in (int, float) or not 0 < updated <= now:
+        updated = None
+    return {"name": name.strip(), "sessionTokens": tokens, "windows": active, "limitsUpdated": updated}
+
+
+if __name__ == "__main__":
+    snapshots = [snapshot for reader in configured_readers() if (snapshot := snapshot_from(reader))]
+    print(json.dumps(snapshots))

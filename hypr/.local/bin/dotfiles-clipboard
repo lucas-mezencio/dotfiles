@@ -1,0 +1,81 @@
+#!/usr/bin/env python3
+"""Provide the clipboard gallery with Cliphist records and thumbnails."""
+
+import argparse
+import base64
+import json
+import re
+import subprocess
+import sys
+
+
+IMAGE_LABEL = re.compile(r"^\[\[ binary data \S+ \S+ (png|jpeg|gif|bmp|tiff) \d+x\d+ \]\]$")
+
+
+def run(*command, **options):
+    return subprocess.run(command, check=True, timeout=8, **options)
+
+
+def list_entries():
+    result = subprocess.run(["cliphist", "-preview-width", "300", "list"],
+                            capture_output=True, text=True, errors="replace", timeout=8)
+    if result.returncode:
+        if "no such file or directory" in result.stderr:
+            return []
+        raise ValueError(result.stderr.strip() or "Não foi possível ler o histórico.")
+    entries = []
+    for line in result.stdout.splitlines():
+        identifier, separator, preview = line.partition("\t")
+        if not separator or not re.fullmatch(r"[0-9]+", identifier):
+            continue
+        entries.append({"id": identifier, "preview": preview, "image": bool(IMAGE_LABEL.fullmatch(preview))})
+    return entries
+
+
+def decode(identifier):
+    return run("cliphist", "decode", identifier, stdout=subprocess.PIPE).stdout
+
+
+def data_type(data):
+    reported = run("file", "--brief", "--mime-type", "-", input=data, stdout=subprocess.PIPE).stdout
+    return reported.decode().strip()
+
+
+def preview(identifier):
+    data = decode(identifier)
+    mime = data_type(data)
+    formats = {"image/png": "png", "image/jpeg": "jpeg", "image/gif": "gif",
+               "image/bmp": "bmp", "image/tiff": "tiff"}
+    if mime not in formats:
+        return
+    fit = run("magick", "-limit", "memory", "96MiB", "-limit", "map", "96MiB",
+              "-limit", "disk", "0", f"{formats[mime]}:-[0]", "-thumbnail", "160x96>",
+              "png:-", input=data, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL).stdout
+    print("data:image/png;base64," + base64.b64encode(fit).decode())
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("command", choices=("list", "preview", "copy", "delete", "wipe"))
+    parser.add_argument("identifier", nargs="?")
+    args = parser.parse_args()
+    if args.command in ("preview", "copy", "delete") and not re.fullmatch(r"[0-9]+", args.identifier or ""):
+        parser.error("informe o identificador numérico de um item")
+    try:
+        if args.command == "list":
+            print(json.dumps(list_entries(), ensure_ascii=False))
+        elif args.command == "copy":
+            data = decode(args.identifier)
+            run("wl-copy", "--type", data_type(data), input=data)
+        elif args.command == "preview":
+            preview(args.identifier)
+        elif args.command == "delete":
+            run("cliphist", "delete", input=f"{args.identifier}\t\n".encode())
+        else:
+            run("cliphist", "wipe")
+    except (OSError, ValueError, subprocess.SubprocessError) as error:
+        parser.exit(1, f"{parser.prog}: {error}\n")
+
+
+if __name__ == "__main__":
+    main()

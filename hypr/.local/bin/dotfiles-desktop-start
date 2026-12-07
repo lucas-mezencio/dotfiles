@@ -1,0 +1,23 @@
+#!/bin/sh
+set -eu
+
+config_home=${XDG_CONFIG_HOME:-"$HOME/.config"}
+
+export DOTFILES_MONITOR_PROFILE=${1:-generic}
+uwsm finalize DOTFILES_MONITOR_PROFILE
+
+if systemctl --user cat dotfiles-quickshell.service >/dev/null 2>&1; then
+    systemctl --user --no-block start dotfiles-quickshell.service
+fi
+systemctl --user --no-block start hyprpolkitagent.service
+
+uwsm app -s s -t service -u dotfiles-idle.service -- hypridle -c "$config_home/hypr/standalone/hypridle.conf"
+uwsm app -s s -t service -u dotfiles-nightlight.service -- hyprsunset --identity
+uwsm app -s s -t service -u dotfiles-clipboard.service -- wl-paste --watch cliphist store
+
+wallpaper="$config_home/dotfiles/theme/wallpaper"
+if systemctl --user cat dotfiles-theme-wallpaper.service >/dev/null 2>&1; then
+    systemctl --user --no-block start dotfiles-theme-wallpaper.service
+elif [ -r "$wallpaper" ] && command -v swaybg >/dev/null; then
+    uwsm app -s s -t service -u dotfiles-wallpaper.service -- swaybg -i "$wallpaper" -m fill
+fi

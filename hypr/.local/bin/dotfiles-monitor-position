@@ -1,0 +1,309 @@
+#!/usr/bin/env python3
+"""Move e configure as saídas da sessão Hyprland dos dotfiles."""
+
+import argparse
+import fcntl
+import itertools
+import json
+import os
+import re
+import secrets
+import subprocess
+import sys
+import tempfile
+import time
+from pathlib import Path
+
+
+PREVIEW_SECONDS = 18
+CONNECTOR = re.compile(r"[A-Za-z0-9._-]+")
+MODE = re.compile(r"([0-9]{1,5})x([0-9]{1,5})@([0-9]{1,4}(?:\.[0-9]{1,6})?)")
+PROPERTIES = ("width", "height", "refreshRate", "scale", "transform")
+
+
+def hyprctl(*args):
+    result = subprocess.run(["hyprctl", *args], check=True, capture_output=True, text=True, timeout=2)
+    return result.stdout.strip()
+
+
+def outputs():
+    return {
+        monitor["name"]: monitor
+        for monitor in json.loads(hyprctl("-j", "monitors"))
+        if not monitor.get("disabled") and monitor.get("mirrorOf") in (None, "", "none")
+        and CONNECTOR.fullmatch(monitor["name"])
+    }
+
+
+def rect(monitor):
+    width, height = monitor["width"], monitor["height"]
+    if monitor["transform"] % 2:
+        width, height = height, width
+    scale = monitor["scale"]
+    return monitor["x"], monitor["y"], int(width / scale + 0.5), int(height / scale + 0.5)
+
+
+def check_overlap(monitors):
+    for (first, a), (second, b) in itertools.combinations(monitors.items(), 2):
+        x, y, width, height = rect(a)
+        other_x, other_y, other_width, other_height = rect(b)
+        if (x < other_x + other_width and x + width > other_x
+                and y < other_y + other_height and y + height > other_y):
+            raise ValueError(f"{first} e {second} se sobrepõem. Ajuste a disposição dos monitores.")
+
+
+def arrange(monitors, selected, direction, anchor):
+    if selected == anchor or selected not in monitors or anchor not in monitors:
+        raise ValueError("Escolha dois monitores ativos e diferentes.")
+
+    _, _, width, height = rect(monitors[selected])
+    x, y, anchor_width, anchor_height = rect(monitors[anchor])
+    x, y = {
+        "left": (x - width, y),
+        "right": (x + anchor_width, y),
+        "above": (x, y - height),
+        "below": (x, y + anchor_height),
+    }[direction]
+    updated = dict(monitors)
+    updated[selected] = {**monitors[selected], "x": x, "y": y}
+    check_overlap(updated)
+    return updated
+
+
+def reconfigure(monitors, selected, mode, scale, transform):
+    if selected not in monitors:
+        raise ValueError("Escolha um monitor ativo.")
+    monitor = monitors[selected]
+    match = MODE.fullmatch(mode)
+    modes = {
+        candidate.removesuffix("Hz") for candidate in monitor.get("availableModes", [])
+    }
+    current_mode = f'{monitor["width"]}x{monitor["height"]}@{float(monitor["refreshRate"]):.3f}'
+    if not match or (mode not in modes and mode != current_mode):
+        raise ValueError("Escolha um modo informado pelo monitor.")
+    if not re.fullmatch(r"[0-9](?:\.[0-9]{1,6})?", scale) or not 0.5 <= float(scale) <= 5:
+        raise ValueError("A escala precisa ficar entre 0,5 e 5.")
+    width, height, refresh = match.groups()
+    adjusted = {**monitor, "width": int(width), "height": int(height), "refreshRate": float(refresh),
+                "scale": float(scale), "transform": transform}
+    x, y, old_width, old_height = rect(monitor)
+    _, _, new_width, new_height = rect(adjusted)
+    # Keep the left and top edges fixed. Neighbors beyond the old right or
+    # bottom edge move by the geometric difference without changing their mode.
+    updated = {
+        name: {
+            **entry,
+            "x": entry["x"] + (new_width - old_width if entry["x"] >= x + old_width else 0),
+            "y": entry["y"] + (new_height - old_height if entry["y"] >= y + old_height else 0),
+        }
+        for name, entry in monitors.items()
+    }
+    updated[selected] = adjusted
+    check_overlap(updated)
+    return updated
+
+
+def write_state(path, data):
+    if data is None:
+        path.unlink(missing_ok=True)
+        return
+    with tempfile.NamedTemporaryFile(dir=path.parent, delete=False) as file:
+        temporary = Path(file.name)
+        try:
+            file.write(data)
+            file.close()
+            temporary.replace(path)
+        finally:
+            temporary.unlink(missing_ok=True)
+
+
+def read_state(path):
+    return path.read_bytes() if path.exists() else None
+
+
+def layout_data(previous, monitors, configuration=()):
+    entries = {}
+    for line in (previous or b"").decode().splitlines():
+        fields = line.split("\t")
+        if len(fields) >= 2 and CONNECTOR.fullmatch(fields[0]):
+            entries[fields[0]] = fields[1:]
+    for name, entry in monitors.items():
+        previous_fields = entries.get(name, [])
+        entries[name] = [f'{entry["x"]}x{entry["y"]}', *previous_fields[1:]]
+    if configuration:
+        name, *fields = configuration
+        entries[name][1:] = fields
+    rows = ["\t".join((name, *fields)) for name, fields in sorted(entries.items())]
+    return "".join(row + "\n" for row in rows).encode()
+
+
+def reload_monitors():
+    response = hyprctl("reload")
+    if response != "ok":
+        raise RuntimeError(response or "O Hyprland recusou o recarregamento.")
+    errors = hyprctl("configerrors")
+    if errors:
+        raise RuntimeError("O Hyprland encontrou erros na configuração.")
+
+
+def confirmation_data(monitors):
+    keys = ("x", "y", *PROPERTIES)
+    return {name: {key: entry[key] for key in keys} for name, entry in monitors.items()}
+
+
+def confirm(expected):
+    deadline = time.monotonic() + 2
+    while True:
+        updated = outputs()
+        if all(
+            name in updated and all(
+                abs(updated[name][key] - value) <= (0.65 if key == "refreshRate" else 0.005)
+                for key, value in properties.items()
+            )
+            for name, properties in expected.items()
+        ):
+            return
+        if time.monotonic() >= deadline:
+            raise RuntimeError("O Hyprland não confirmou o layout. Confira os modos e overrides locais.")
+        time.sleep(0.1)
+
+
+def save_layout(path, candidate, expected=None):
+    previous = read_state(path)
+    write_state(path, candidate)
+    try:
+        reload_monitors()
+        if expected is not None:
+            confirm(expected)
+    except (OSError, ValueError, RuntimeError, subprocess.SubprocessError):
+        write_state(path, previous)
+        reload_monitors()
+        raise
+
+
+def preview_paths(profile):
+    instance = os.environ.get("HYPRLAND_INSTANCE_SIGNATURE", "")
+    runtime = os.environ.get("XDG_RUNTIME_DIR")
+    if not runtime or not CONNECTOR.fullmatch(instance):
+        raise ValueError("A prévia exige uma sessão Hyprland ativa.")
+    base = Path(runtime) / ("dotfiles-monitor-" + instance + "-" + profile)
+    return Path(f"{base}.tsv"), Path(f"{base}.json")
+
+
+def read_preview(metadata):
+    if not metadata.exists():
+        return None
+    return json.loads(metadata.read_text())
+
+
+def cancel_preview(trial, metadata):
+    exists = trial.exists() or metadata.exists()
+    trial.unlink(missing_ok=True)
+    metadata.unlink(missing_ok=True)
+    if exists:
+        reload_monitors()
+
+
+def start_preview(args, path, trial, metadata):
+    monitors = reconfigure(outputs(), args.selected, args.mode, args.scale, args.transform)
+    expected = confirmation_data(monitors)
+    candidate = layout_data(read_state(path), monitors, (
+        args.selected, args.mode, args.scale, str(args.transform),
+    ))
+    token = secrets.token_hex(12)
+    preview = {"token": token, "until": time.monotonic() + PREVIEW_SECONDS, "expected": expected}
+    write_state(metadata, json.dumps(preview).encode())
+    try:
+        # This worker outlives the panel. Its input is the session's runtime
+        # directory, so an interrupted preview can never change saved modes.
+        subprocess.Popen(
+            [sys.executable, str(Path(__file__).resolve()), "expire", token],
+            start_new_session=True,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+        write_state(trial, candidate)
+        reload_monitors()
+        confirm(expected)
+    except (OSError, ValueError, RuntimeError, subprocess.SubprocessError):
+        cancel_preview(trial, metadata)
+        raise
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    actions = parser.add_subparsers(dest="action", required=True)
+    move = actions.add_parser("move")
+    move.add_argument("selected")
+    move.add_argument("direction", choices=("left", "right", "above", "below"))
+    move.add_argument("anchor")
+    preview = actions.add_parser("preview")
+    preview.add_argument("selected")
+    preview.add_argument("mode")
+    preview.add_argument("scale")
+    preview.add_argument("transform", type=int, choices=range(8))
+    for action in ("reset", "status", "keep", "revert"):
+        actions.add_parser(action)
+    expire = actions.add_parser("expire")
+    expire.add_argument("token")
+    args = parser.parse_args()
+
+    profile = os.environ.get("DOTFILES_MONITOR_PROFILE")
+    if profile not in ("generic", "desktop"):
+        parser.exit(1, "Configuração disponível na sessão Hyprland independente dos dotfiles.\n")
+    directory = Path(os.environ.get("XDG_STATE_HOME") or Path.home() / ".local/state") / "dotfiles-monitors"
+
+    try:
+        trial, metadata = preview_paths(profile)
+        if args.action == "expire":
+            pending = read_preview(metadata)
+            if pending is None or pending["token"] != args.token:
+                return
+            time.sleep(max(0, pending["until"] - time.monotonic()))
+        directory.mkdir(mode=0o700, parents=True, exist_ok=True)
+        path = directory / f"{profile}.tsv"
+        with (directory / f"{profile}.lock").open("a") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            pending = read_preview(metadata)
+            if args.action == "expire":
+                if pending and pending["token"] == args.token:
+                    cancel_preview(trial, metadata)
+                return
+            if pending and pending["until"] <= time.monotonic():
+                cancel_preview(trial, metadata)
+                pending = None
+            if args.action == "status":
+                print(max(1, int(pending["until"] - time.monotonic() + 0.999)) if pending else 0)
+                return
+            if args.action == "revert":
+                cancel_preview(trial, metadata)
+                return
+            if args.action == "keep":
+                if not pending or not trial.exists():
+                    raise ValueError("A prévia expirou.")
+                candidate = trial.read_bytes()
+                trial.unlink()
+                try:
+                    save_layout(path, candidate, pending["expected"])
+                finally:
+                    metadata.unlink(missing_ok=True)
+                return
+            if pending:
+                raise ValueError("Confirme ou reverta a prévia antes de mudar o layout.")
+            if args.action == "preview":
+                start_preview(args, path, trial, metadata)
+                return
+            previous = read_state(path)
+            if args.action == "reset":
+                if previous is not None:
+                    save_layout(path, None)
+                return
+            moved = arrange(outputs(), args.selected, args.direction, args.anchor)
+            save_layout(path, layout_data(previous, moved), confirmation_data(moved))
+    except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as error:
+        parser.exit(1, f"{error}\n")
+
+
+if __name__ == "__main__":
+    main()

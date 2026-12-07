@@ -1,0 +1,16 @@
+amd-ucode
+linux-firmware-amdgpu
+linux-firmware-mediatek
+linux-firmware-realtek
+mesa
+vulkan-radeon
+networkmanager
+wireless-regdb
+bluez
+bluez-utils
+pipewire
+pipewire-audio
+pipewire-alsa
+pipewire-pulse
+wireplumber
+alsa-utils

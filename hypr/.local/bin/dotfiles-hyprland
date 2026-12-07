@@ -1,0 +1,10 @@
+#!/bin/sh
+set -eu
+
+config_home=${XDG_CONFIG_HOME:-"$HOME/.config"}
+case "${1:-}" in
+    "") filename=hyprland-standalone.lua ;;
+    desktop) filename=hyprland-standalone-desktop.lua ;;
+    *) printf '%s\n' 'Uso: dotfiles-hyprland [desktop]' >&2; exit 2 ;;
+esac
+exec uwsm start -e -D Hyprland -N 'Hyprland (dotfiles)' hyprland.desktop -- -- --config "$config_home/hypr/$filename"

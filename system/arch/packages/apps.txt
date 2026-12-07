@@ -1,0 +1,14 @@
+gnome-calculator
+chromium
+ghostty
+nautilus
+evince
+imv
+mpv
+neovim
+tmux
+lazygit
+python
+nodejs
+npm
+zoxide

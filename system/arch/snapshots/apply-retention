@@ -1,0 +1,25 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+policy=${1:-$(dirname -- "$0")/retention.conf}
+declare -A retention=()
+
+while IFS= read -r line || [[ -n $line ]]; do
+    [[ -z $line || $line == \#* ]] && continue
+    if [[ ! $line =~ ^(root|home)=([1-9][0-9]*)$ ]]; then
+        printf 'Linha inválida em %s: %s\n' "$policy" "$line" >&2
+        exit 2
+    fi
+    retention[${BASH_REMATCH[1]}]=${BASH_REMATCH[2]}
+done < "$policy"
+
+for profile in root home; do
+    [[ -v retention[$profile] ]] || continue
+    snapper -c "$profile" get-config >/dev/null
+done
+
+for profile in root home; do
+    [[ -v retention[$profile] ]] || continue
+    snapper -c "$profile" set-config "NUMBER_LIMIT=${retention[$profile]}" \
+        NUMBER_LIMIT_IMPORTANT=0 NUMBER_MIN_AGE=0 NUMBER_CLEANUP=yes TIMELINE_CREATE=no
+done

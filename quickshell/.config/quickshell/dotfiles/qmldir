@@ -1,0 +1,7 @@
+singleton Theme 1.0 Theme.qml
+singleton BarLayout 1.0 BarLayout.qml
+singleton Desktop 1.0 Desktop.qml
+singleton Notifications 1.0 Notifications.qml
+singleton AgentUsage 1.0 AgentUsage.qml
+StatusButton 1.0 StatusButton.qml
+PanelText 1.0 PanelText.qml

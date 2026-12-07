@@ -1,0 +1,11 @@
+base
+linux
+mkinitcpio
+limine
+efibootmgr
+dosfstools
+cryptsetup
+btrfs-progs
+kbd
+git
+stow

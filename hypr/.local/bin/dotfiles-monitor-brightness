@@ -1,0 +1,79 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+operation=${1:-get}
+output=${2:-$(hyprctl -j monitors | jq -er '.[] | select(.focused).name')}
+requested=${3:-}
+[[ $output =~ ^[[:alnum:]_.-]+$ ]] || exit 2
+case "$operation" in get|up|down|set) ;; *) exit 2 ;; esac
+if [[ $operation == set ]]; then
+    [[ $requested =~ ^[0-9]{1,3}$ ]] || exit 2
+    requested=$((10#$requested))
+    (( requested >= 1 && requested <= 100 )) || exit 2
+fi
+
+config_home=${XDG_CONFIG_HOME:-"$HOME/.config"}
+
+internal_brightness() {
+    local device
+    # The kernel can expose several controllers for the same panel. Let
+    # brightnessctl choose the first backlight instead of using LED devices.
+    local -a control=(brightnessctl --class=backlight --machine-readable)
+    case "$operation" in
+        up) "${control[@]}" set +5% >/dev/null ;;
+        down) "${control[@]}" --min-value=1 set 5%- >/dev/null ;;
+        set) "${control[@]}" --min-value=1 set "${requested}%" >/dev/null ;;
+    esac
+    device=$("${control[@]}" info) || return 1
+    cut -d, -f4 <<<"$device" | tr -d '%'
+}
+
+external_brightness() {
+    local bus channel target current maximum configured
+    local -A buses=()
+    # A connector is unambiguous if it has exactly one kernel DDC association.
+    # An explicit choice also has to match that connector.
+    configured=$(awk -v output="$output" '$1 == output && $2 ~ /^[0-9]+$/ {print $2; exit}' \
+        "$config_home/dotfiles/brightness.conf" 2>/dev/null) || configured=""
+    for channel in /sys/class/drm/card*-"$output"/ddc; do
+        target=$(readlink -e -- "$channel") || continue
+        if [[ ${target##*/} =~ ^i2c-([0-9]+)$ ]]; then
+            buses[${BASH_REMATCH[1]}]=1
+        fi
+    done
+    if [[ -n $configured ]]; then
+        [[ ${buses[$configured]:-} ]] || return 1
+        bus=$configured
+    else
+        [[ ${buses[*]:-} ]] && (( ${#buses[@]} == 1 )) || return 1
+        for bus in "${!buses[@]}"; do break; done
+    fi
+
+    read -r current maximum < <(ddcutil --bus "$bus" --brief getvcp 10 |
+        awk '$1 == "VCP" && $2 == "10" && $3 == "C" {print $4, $5}')
+    [[ $current =~ ^[0-9]+$ && $maximum =~ ^[1-9][0-9]*$ ]] || return 1
+    if [[ $operation == get ]]; then
+        printf '%s\n' "$(( (100 * current + maximum / 2) / maximum ))"
+        return
+    fi
+    case "$operation" in
+        up) requested=$(( (100 * current + maximum / 2) / maximum + 5 )) ;;
+        down) requested=$(( (100 * current + maximum / 2) / maximum - 5 )) ;;
+    esac
+    if (( requested > 100 )); then requested=100; fi
+    if (( requested < 1 )); then requested=1; fi
+    local raw=$(( (requested * maximum + 50) / 100 ))
+    if (( raw < 1 )); then raw=1; fi
+    ddcutil --bus "$bus" setvcp 10 "$raw" >/dev/null
+    printf '%s\n' "$(( (100 * raw + maximum / 2) / maximum ))"
+}
+
+case "$output" in
+    eDP-*|LVDS-*|DSI-*)
+        if command -v brightnessctl >/dev/null && compgen -G '/sys/class/backlight/*' >/dev/null; then
+            internal_brightness
+            exit
+        fi
+        ;;
+esac
+external_brightness

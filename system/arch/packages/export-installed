@@ -1,0 +1,23 @@
+#!/bin/sh
+set -eu
+
+export LC_ALL=C
+
+tmp=$(mktemp -d)
+trap 'rm -rf -- "$tmp"' EXIT
+pacman -Q > "$tmp/installed"
+pacman -Qeq > "$tmp/explicit"
+pacman -Sl > "$tmp/repos"
+
+awk '
+    FILENAME == ARGV[1] { explicit[$1] = 1; next }
+    FILENAME == ARGV[2] {
+        repo[$2] = ($2 in repo ? repo[$2] "," : "") $1
+        next
+    }
+    BEGIN { OFS = "\t"; print "package", "version", "reason", "configured_repos" }
+    {
+        print $1, $2, ($1 in explicit ? "explicit" : "dependency"),
+            ($1 in repo ? repo[$1] : "foreign")
+    }
+' "$tmp/explicit" "$tmp/repos" "$tmp/installed"

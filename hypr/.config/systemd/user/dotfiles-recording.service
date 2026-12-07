@@ -1,0 +1,12 @@
+[Unit]
+Description=Gravação de tela dos dotfiles
+PartOf=graphical-session.target
+After=graphical-session.target
+ConditionEnvironment=WAYLAND_DISPLAY
+
+[Service]
+Type=exec
+ExecStart=%h/.local/bin/dotfiles-desktop record-run
+KillSignal=SIGINT
+TimeoutStopSec=20
+Slice=session.slice

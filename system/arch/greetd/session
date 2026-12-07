@@ -1,0 +1,10 @@
+#!/bin/sh
+set -eu
+
+case "${1:-generic}" in
+    desktop) set -- desktop ;;
+    generic) set -- ;;
+    *) exit 2 ;;
+esac
+
+exec systemd-cat --identifier=dotfiles-session "$HOME/.local/bin/dotfiles-hyprland" "$@"

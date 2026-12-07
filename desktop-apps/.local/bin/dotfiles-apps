@@ -1,0 +1,199 @@
+#!/usr/bin/env python3
+"""Register desktop launchers and set XDG application preferences."""
+
+import argparse
+import fcntl
+import os
+import re
+import tempfile
+from pathlib import Path
+from urllib.parse import urlsplit
+
+
+DEFAULTS = {
+    "browser": (
+        "x-scheme-handler/http", "x-scheme-handler/https", "text/html",
+        "application/xhtml+xml",
+    ),
+    "files": ("inode/directory",),
+    "pdf": ("application/pdf",),
+    "image": (
+        "image/png", "image/jpeg", "image/webp", "image/gif", "image/avif",
+        "image/bmp", "image/tiff",
+    ),
+    "video": (
+        "video/mp4", "video/x-matroska", "video/webm", "video/mpeg",
+        "video/quicktime", "video/x-msvideo",
+    ),
+    "audio": (
+        "audio/mpeg", "audio/flac", "audio/ogg", "audio/opus", "audio/wav",
+        "audio/mp4", "audio/x-wav",
+    ),
+    "text": ("text/plain",),
+}
+
+
+def xdg_home(variable, fallback):
+    return Path(os.environ.get(variable) or Path.home() / fallback)
+
+
+def write_atomic(path, content, replace):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.NamedTemporaryFile("w", encoding="utf-8", dir=path.parent, delete=False) as file:
+        temporary = Path(file.name)
+        try:
+            file.write(content)
+            file.close()
+            if replace:
+                temporary.replace(path)
+            else:
+                # Preserve any existing launcher, including one created concurrently.
+                os.link(temporary, path)
+        finally:
+            temporary.unlink(missing_ok=True)
+
+
+def ordinary_value(value):
+    if not value.strip() or any(ord(char) < 32 or ord(char) == 127 for char in value):
+        raise ValueError("título e ícone precisam ser valores de uma linha")
+    return value.replace("\\", "\\\\").replace(" ", "\\s")
+
+
+def exec_argument(value):
+    # Desktop Entry first unescapes the value, then parses the quoted argument.
+    # The URL is one argv element even when it has query parameters.
+    quoted = "".join("\\" + char if char in '\\"$`' else char for char in value)
+    return '"' + quoted.replace("\\", "\\\\").replace("%", "%%") + '"'
+
+
+def create_webapp(args):
+    if not re.fullmatch(r"[a-z0-9][a-z0-9-]*", args.id):
+        raise ValueError("use um ID com letras minúsculas, números e hífens")
+    if any(char.isspace() or ord(char) < 32 or ord(char) == 127 for char in args.url):
+        raise ValueError("codifique espaços e caracteres de controle na URL")
+    # Chromium receives the address as a flag value and can only open HTTP(S).
+    url = urlsplit(args.url)
+    if url.scheme not in ("http", "https") or not url.hostname or url.username is not None:
+        raise ValueError("use uma URL HTTP(S) sem credenciais")
+
+    path = xdg_home("XDG_DATA_HOME", ".local/share") / "applications" / f"dotfiles-web-{args.id}.desktop"
+    write_atomic(path, "\n".join((
+        "[Desktop Entry]",
+        "Type=Application",
+        f"Name={ordinary_value(args.name)}",
+        f"Exec=chromium {exec_argument('--app=' + args.url)}",
+        "TryExec=chromium",
+        f"Icon={ordinary_value(args.icon)}",
+        "Categories=Network;",
+        "",
+    )), replace=False)
+    print(path)
+
+
+def set_default(args):
+    if not re.fullmatch(r"[A-Za-z0-9_][A-Za-z0-9_.+-]*\.desktop", args.desktop_id):
+        raise ValueError("informe o ID de uma entrada .desktop")
+    data_dirs = os.environ.get("XDG_DATA_DIRS") or "/usr/local/share:/usr/share"
+    roots = [xdg_home("XDG_DATA_HOME", ".local/share"), *map(Path, data_dirs.split(":"))]
+    # A desktop ID can represent a file in a subdirectory of applications/.
+    for root in roots:
+        applications = root / "applications"
+        if (applications / args.desktop_id).is_file() or any(
+            str(path.relative_to(applications)).replace("/", "-") == args.desktop_id
+            for path in applications.rglob("*.desktop")
+        ):
+            break
+    else:
+        raise ValueError(f"entrada não instalada: {args.desktop_id}")
+    config = xdg_home("XDG_CONFIG_HOME", ".config")
+    state = xdg_home("XDG_STATE_HOME", ".local/state") / "dotfiles"
+    state.mkdir(parents=True, exist_ok=True)
+    with (state / "apps.lock").open("a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        if args.role == "terminal":
+            path = (config / "xdg-terminals.list").resolve()
+            lines = read_lines(path)
+            remaining = [line for line in lines if line.strip() != args.desktop_id]
+            write_atomic(path, "\n".join([args.desktop_id, *remaining, ""]), replace=True)
+        else:
+            path = (config / "mimeapps.list").resolve()
+            lines = read_lines(path)
+            types = dict.fromkeys((*DEFAULTS[args.role], *args.mime))
+            set_mime_group(lines, "Default Applications", types, args.desktop_id)
+            set_mime_group(lines, "Added Associations", types, args.desktop_id)
+            set_mime_group(lines, "Removed Associations", types, args.desktop_id, remove=True)
+            write_atomic(path, "\n".join([*lines, ""]), replace=True)
+
+
+def read_lines(path):
+    try:
+        return path.read_text(encoding="utf-8").splitlines()
+    except FileNotFoundError:
+        return []
+
+
+def set_mime_group(lines, group, types, desktop_id, remove=False):
+    header = f"[{group}]"
+    try:
+        start = next(index for index, line in enumerate(lines) if line.strip() == header) + 1
+    except StopIteration:
+        if remove:
+            return
+        if lines and lines[-1]:
+            lines.append("")
+        lines.append(header)
+        start = len(lines)
+    end = next((index for index in range(start, len(lines)) if lines[index].lstrip().startswith("[")), len(lines))
+    remaining = dict(types)
+    updated = []
+    for line in lines[start:end]:
+        key, separator, value = line.partition("=")
+        mime = key.strip()
+        if not separator or mime not in types:
+            updated.append(line)
+            continue
+        if mime not in remaining:
+            continue
+        del remaining[mime]
+        fallbacks = [entry.strip() for entry in value.split(";") if entry.strip() not in ("", desktop_id)]
+        choices = fallbacks if remove else [desktop_id, *fallbacks]
+        if choices:
+            updated.append(f"{mime}={';'.join(choices)};")
+    while updated and not updated[-1]:
+        updated.pop()
+    if not remove:
+        updated.extend(f"{mime}={desktop_id};" for mime in remaining)
+    if end < len(lines):
+        updated.append("")
+    lines[start:end] = updated
+
+
+def main():
+    parser = argparse.ArgumentParser(description="Web apps e aplicativos padrão do desktop")
+    commands = parser.add_subparsers(dest="command", required=True)
+    webapp = commands.add_parser("webapp", help="criar um lançador no modo app do Chromium")
+    webapp.add_argument("id")
+    webapp.add_argument("name")
+    webapp.add_argument("url")
+    webapp.add_argument("--icon", default="internet-web-browser")
+    default = commands.add_parser("default", help="escolher o aplicativo padrão de uma categoria")
+    default.add_argument("role", choices=[*DEFAULTS, "terminal"])
+    default.add_argument("desktop_id")
+    default.add_argument("--mime", action="append", default=[], help="associação adicional")
+
+    args = parser.parse_args()
+    try:
+        if args.command == "webapp":
+            create_webapp(args)
+        else:
+            if any(not re.fullmatch(r"[a-zA-Z0-9_+.\-]+/[a-zA-Z0-9_+.\-]+", mime) for mime in args.mime):
+                raise ValueError("informe tipos MIME no formato tipo/subtipo")
+            if args.mime and args.role == "terminal":
+                raise ValueError("use outra categoria para associações MIME")
+            set_default(args)
+    except (ValueError, OSError) as error:
+        parser.exit(1, f"{parser.prog}: {error}\n")
+
+
+if __name__ == "__main__":
+    main()

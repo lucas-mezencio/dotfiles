@@ -1,0 +1,11 @@
+[Unit]
+Description=Papel de parede do tema dos dotfiles
+PartOf=graphical-session.target
+After=graphical-session.target
+ConditionEnvironment=WAYLAND_DISPLAY
+ConditionEnvironment=DOTFILES_MONITOR_PROFILE
+
+[Service]
+Type=exec
+ExecStart=%h/.local/bin/dotfiles-theme wallpaper --run
+Slice=session.slice

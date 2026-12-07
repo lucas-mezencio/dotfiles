@@ -1,0 +1,338 @@
+#!/usr/bin/env python3
+"""Selecione as cores e o papel de parede do desktop."""
+
+import argparse
+import fcntl
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+import tomllib
+from pathlib import Path
+
+
+DEFAULT_THEME = "tokyo-night"
+FONT = "JetBrainsMono Nerd Font"
+SLUG = re.compile(r"[a-z0-9]+(?:-[a-z0-9]+)*")
+HEX = re.compile(r"#[0-9a-fA-F]{6}")
+PALETTE_KEYS = (
+    "background", "red", "green", "yellow", "blue", "magenta", "cyan", "foreground",
+    "muted", "bright_red", "bright_green", "bright_yellow", "bright_blue",
+    "bright_magenta", "bright_cyan", "bright_foreground",
+)
+IMAGE_EXTENSIONS = {".avif", ".bmp", ".gif", ".jpeg", ".jpg", ".png", ".tif", ".tiff", ".webp"}
+
+
+def xdg_home(variable, fallback):
+    return Path(os.environ.get(variable) or (Path.home() / fallback)).absolute()
+
+
+def catalog(config):
+    result = {}
+    for directory in (config / "dotfiles/themes", config / "dotfiles/themes-local"):
+        for file in directory.glob("*.toml"):
+            if SLUG.fullmatch(file.stem):
+                result[file.stem] = file
+    return result
+
+
+def read_palette(path):
+    with path.open("rb") as file:
+        palette = tomllib.load(file)
+    for key in (*PALETTE_KEYS, "accent", "selection", "lighter_background"):
+        value = palette.get(key)
+        if not isinstance(value, str) or not HEX.fullmatch(value):
+            raise ValueError(f"{path.name}: {key} precisa estar no formato #RRGGBB")
+    return palette
+
+
+def read_selection(pointer):
+    try:
+        with (pointer / "selection.json").open() as file:
+            return json.load(file)
+    except FileNotFoundError:
+        return {"id": DEFAULT_THEME, "wallpapers": {}}
+
+
+def readable_wallpaper(selection, config):
+    paths = [selection["wallpapers"].get(selection["id"])]
+    if selection["id"] == DEFAULT_THEME:
+        paths.append(config / "dotfiles/theme/wallpaper")
+    for path in filter(None, paths):
+        file = Path(path)
+        if file.is_file() and os.access(file, os.R_OK):
+            return file
+    return None
+
+
+def display_palette(palette):
+    # Muted text needs more contrast than a muted ANSI color. Blend the
+    # foreground only slightly into the surface so secondary labels stay legible.
+    def channel_mix(offset):
+        text = int(palette["foreground"][offset:offset + 2], 16)
+        surface = int(palette["lighter_background"][offset:offset + 2], 16)
+        return f"{round(text * 0.8 + surface * 0.2):02x}"
+
+    return {
+        "background": palette["background"], "surface": palette["lighter_background"],
+        "text": palette["foreground"], "muted": "#" + "".join(map(channel_mix, (1, 3, 5))),
+        "accent": palette["accent"], "danger": palette["red"],
+        "fontFamily": palette["font_family"] if isinstance(palette.get("font_family"), str) else FONT,
+    }
+
+
+def render_hyprland(palette):
+    def rgb(key):
+        return f"rgb({palette[key][1:]})"
+
+    return f"""hl.config({{
+  general = {{ col = {{ active_border = "{rgb('accent')}", inactive_border = "{rgb('muted')}" }} }},
+  group = {{ col = {{ border_active = "{rgb('accent')}", border_inactive = "{rgb('muted')}" }} }},
+  misc = {{ background_color = "{rgb('background')}" }},
+}})
+"""
+
+
+def render_ghostty(palette):
+    settings = {
+        "background": palette["background"], "foreground": palette["foreground"],
+        "cursor-color": palette["bright_foreground"], "selection-background": palette["selection"],
+        "selection-foreground": palette["bright_foreground"],
+    }
+    return "".join(f"{key} = {value}\n" for key, value in settings.items()) + "".join(
+        f"palette = {index}={palette[key]}\n" for index, key in enumerate(PALETTE_KEYS)
+    )
+
+
+def render_hyprlock(palette):
+    return "".join(f"$lock_{key} = rgb({palette[key][1:]})\n" for key in (
+        "background", "lighter_background", "accent", "bright_foreground", "yellow", "red",
+    ))
+
+
+def render_gtk(palette, version):
+    if version == 3:
+        mapping = {
+            "theme_bg_color": "background", "theme_fg_color": "foreground",
+            "theme_base_color": "lighter_background", "theme_text_color": "foreground",
+            "theme_selected_bg_color": "selection", "theme_selected_fg_color": "bright_foreground",
+            "error_color": "red", "warning_color": "yellow", "success_color": "green",
+        }
+        return "".join(f"@define-color {key} {palette[color]};\n" for key, color in mapping.items())
+
+    mapping = {
+        "accent-color": "accent", "accent-bg-color": "accent", "accent-fg-color": "background",
+        "window-bg-color": "background", "window-fg-color": "foreground",
+        "view-bg-color": "background", "view-fg-color": "foreground",
+        "headerbar-bg-color": "lighter_background", "headerbar-fg-color": "foreground",
+        "sidebar-bg-color": "lighter_background", "sidebar-fg-color": "foreground",
+        "card-bg-color": "lighter_background", "card-fg-color": "foreground",
+        "popover-bg-color": "lighter_background", "popover-fg-color": "foreground",
+        "dialog-bg-color": "lighter_background", "dialog-fg-color": "foreground",
+    }
+    return ":root {\n" + "".join(f"    --{key}: {palette[color]};\n" for key, color in mapping.items()) + "}\n"
+
+
+def render_qt(palette):
+    # QPalette::ColorRole order as serialized by qt6ct.
+    roles = (
+        "foreground", "lighter_background", "selection", "muted", "background", "muted",
+        "foreground", "bright_foreground", "foreground", "background", "lighter_background",
+        "background", "selection", "bright_foreground", "blue", "magenta",
+        "lighter_background", "background", "lighter_background", "foreground", "bright_blue", "accent",
+    )
+    disabled_roles = tuple("muted" if key == "foreground" else key for key in roles)
+    return "[ColorScheme]\n" + "".join(
+        f"{group}_colors=" + ", ".join("#ff" + palette[key][1:] for key in colors) + "\n"
+        for group, colors in (("active", roles), ("inactive", roles), ("disabled", disabled_roles))
+    )
+
+
+def update_selection(pointer, builds, selection, palette):
+    if pointer.exists() and not pointer.is_symlink():
+        raise ValueError(f"{pointer} existe e não é um link")
+    previous = pointer.resolve() if pointer.is_symlink() else None
+    directory = Path(tempfile.mkdtemp(prefix="palette-", dir=builds))
+    published = False
+    try:
+        (directory / "selection.json").write_text(json.dumps(selection), encoding="utf-8")
+        (directory / "quickshell.json").write_text(json.dumps(display_palette(palette)), encoding="utf-8")
+        (directory / "hyprland.lua").write_text(render_hyprland(palette), encoding="utf-8")
+        (directory / "ghostty.conf").write_text(render_ghostty(palette), encoding="utf-8")
+        (directory / "hyprlock-colors.conf").write_text(render_hyprlock(palette), encoding="utf-8")
+        for version in (3, 4):
+            (directory / f"gtk{version}.css").write_text(render_gtk(palette, version), encoding="utf-8")
+        (directory / "qt6ct-colors.conf").write_text(render_qt(palette), encoding="utf-8")
+        pointer.parent.mkdir(parents=True, exist_ok=True)
+        with tempfile.TemporaryDirectory(prefix=".dotfiles-theme-", dir=pointer.parent) as staging:
+            link = Path(staging) / "active"
+            link.symlink_to(directory, target_is_directory=True)
+            link.replace(pointer)
+        published = True
+    finally:
+        if not published:
+            shutil.rmtree(directory)
+    # Keep the previous generation available for readers still using its path.
+    for old in builds.glob("palette-*"):
+        if old not in (directory, previous) and old.is_dir() and not old.is_symlink():
+            shutil.rmtree(old, ignore_errors=True)
+
+
+def live_refresh(config):
+    if not os.environ.get("HYPRLAND_INSTANCE_SIGNATURE") or not os.environ.get("DOTFILES_MONITOR_PROFILE"):
+        return
+
+    def run(*command):
+        try:
+            return subprocess.run(command, capture_output=True, timeout=6).returncode == 0
+        except (OSError, subprocess.TimeoutExpired):
+            return False
+
+    if not run("hyprctl", "reload"):
+        print("Paleta salva. O Hyprland não confirmou a atualização.", file=sys.stderr)
+    run("quickshell", "--path", str(config / "quickshell/dotfiles"), "ipc", "call", "theme", "reload")
+    run("systemctl", "--user", "restart", "dotfiles-theme-wallpaper.service")
+    if run("systemctl", "--user", "is-active", "--quiet", "app-com.mitchellh.ghostty.service"):
+        run("systemctl", "--user", "reload", "app-com.mitchellh.ghostty.service")
+
+
+def choose_wallpaper(args):
+    if args.clear:
+        return None
+    if args.pick:
+        selector = shutil.which("zenity")
+        if not selector:
+            raise ValueError("Instale zenity ou informe o caminho de uma imagem.")
+        result = subprocess.run(
+            [selector, "--file-selection", "--title", "Escolher papel de parede",
+             "--file-filter", "Imagens | *.jpg *.jpeg *.png *.webp *.avif *.bmp *.gif *.tif *.tiff"],
+            capture_output=True, text=True,
+        )
+        if result.returncode == 1:
+            return ""
+        result.check_returncode()
+        path = Path(result.stdout.rstrip("\n")).expanduser().resolve()
+    elif args.image:
+        path = Path(args.image).expanduser().resolve()
+    else:
+        raise ValueError("Informe uma imagem, --pick ou --clear.")
+    if path.suffix.lower() not in IMAGE_EXTENSIONS or not path.is_file() or not os.access(path, os.R_OK):
+        raise ValueError(f"Imagem indisponível ou formato inválido: {path}")
+    return str(path)
+
+
+def install_toolkit(config, toolkit):
+    if toolkit == "gtk":
+        files = {
+            config / f"gtk-{version}.0/gtk.css": f'@import url("../dotfiles-theme-active/gtk{version}.css");\n'
+            for version in (3, 4)
+        }
+    else:
+        palette = config / "dotfiles-theme-active/qt6ct-colors.conf"
+        files = {
+            config / "qt6ct/qt6ct.conf": "[Appearance]\nstyle=Fusion\ncustom_palette=true\n"
+                f"color_scheme_path={json.dumps(str(palette), ensure_ascii=False)}\n",
+            config / "uwsm/env-hyprland.d/50-dotfiles-qt6ct":
+                'if [ -z "${QT_QPA_PLATFORMTHEME:-}" ]; then\n    export QT_QPA_PLATFORMTHEME=qt6ct\nfi\n',
+        }
+    for path, contents in files.items():
+        path.parent.mkdir(parents=True, exist_ok=True)
+        try:
+            with path.open("x", encoding="utf-8") as file:
+                file.write(contents)
+        except FileExistsError:
+            print(f"Preservado: {path}. Veja a inclusão manual no guia de temas.")
+        else:
+            print(path)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    commands = parser.add_subparsers(dest="command", required=True)
+    commands.add_parser("list", help="listar temas").add_argument("--json", action="store_true")
+    commands.add_parser("current", help="mostrar o identificador do tema ativo")
+    show = commands.add_parser("show", help="mostrar as cores do tema")
+    show.add_argument("id", nargs="?")
+    show.add_argument("--json", action="store_true")
+    commands.add_parser("set", help="aplicar um tema").add_argument("id")
+    toolkit = commands.add_parser("toolkit", help="habilitar a paleta para GTK ou Qt6CT")
+    toolkit.add_argument("toolkit", choices=("gtk", "qt"))
+    wallpaper = commands.add_parser("wallpaper", help="escolher o papel de parede deste tema")
+    source = wallpaper.add_mutually_exclusive_group(required=True)
+    source.add_argument("image", nargs="?")
+    source.add_argument("--pick", action="store_true")
+    source.add_argument("--clear", action="store_true")
+    source.add_argument("--run", action="store_true", help=argparse.SUPPRESS)
+    args = parser.parse_args()
+
+    config = xdg_home("XDG_CONFIG_HOME", ".config")
+    pointer = config / "dotfiles-theme-active"
+    builds = xdg_home("XDG_STATE_HOME", ".local/state") / "dotfiles/theme"
+    themes = catalog(config)
+
+    def load(slug):
+        if slug not in themes:
+            raise ValueError(f"Tema desconhecido: {slug}. Use dotfiles-theme list.")
+        return read_palette(themes[slug])
+
+    try:
+        if args.command == "toolkit":
+            if not (pointer / "gtk3.css").is_file():
+                raise ValueError("Aplique primeiro: dotfiles-theme set tokyo-night.")
+            install_toolkit(config, args.toolkit)
+            return
+        if args.command in ("list", "current", "show") or getattr(args, "run", False):
+            selection = read_selection(pointer)
+            if selection["id"] not in themes:
+                selection["id"] = DEFAULT_THEME
+            slug = selection["id"]
+            if args.command == "current":
+                print(slug)
+            elif args.command == "list":
+                entries = [
+                    {"id": key, "name": key.replace("-", " ").title(), "active": key == slug}
+                    for key in sorted(themes)
+                ]
+                if args.json:
+                    print(json.dumps(entries, ensure_ascii=False))
+                else:
+                    print("\n".join(f"{'*' if entry['active'] else ' '} {entry['id']}" for entry in entries))
+            elif args.command == "show":
+                slug = args.id or slug
+                if args.json:
+                    print(json.dumps(display_palette(load(slug)), indent=2, ensure_ascii=False))
+                else:
+                    load(slug)
+                    print(themes[slug].read_text(encoding="utf-8").rstrip())
+            else:
+                image = readable_wallpaper(selection, config)
+                swaybg = shutil.which("swaybg")
+                if image and swaybg:
+                    os.execv(swaybg, [swaybg, "-i", str(image), "-m", "fill"])
+            return
+
+        image = choose_wallpaper(args) if args.command == "wallpaper" else None
+        if image == "":
+            return
+        builds.mkdir(parents=True, exist_ok=True)
+        with (builds / "switch.lock").open("a") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            selection = read_selection(pointer)
+            if args.command == "set":
+                selection["id"] = args.id
+            elif args.clear:
+                selection["wallpapers"].pop(selection["id"], None)
+            else:
+                selection["wallpapers"][selection["id"]] = image
+            update_selection(pointer, builds, selection, load(selection["id"]))
+            live_refresh(config)
+        print(selection["id"])
+    except (OSError, ValueError, RuntimeError, subprocess.CalledProcessError) as error:
+        parser.exit(1, f"{parser.prog}: {error}\n")
+
+
+if __name__ == "__main__":
+    main()

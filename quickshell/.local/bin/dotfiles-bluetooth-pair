@@ -1,0 +1,228 @@
+#!/usr/bin/python
+"""Pair one BlueZ device with prompts carried over stdin and stdout."""
+
+import argparse
+import json
+import os
+import re
+import sys
+
+try:
+    from gi.repository import Gio, GLib
+except ImportError:
+    print(json.dumps({"event": "result", "ok": False, "message": "Instale python-gobject para parear pelo painel."}), flush=True)
+    sys.exit(1)
+
+
+SERVICE = "org.bluez"
+BUS_NAME = "org.freedesktop.DBus"
+AGENT_PATH = "/io/dotfiles/BluetoothAgent"
+AGENT_MANAGER = "org.bluez.AgentManager1"
+DEVICE_INTERFACE = "org.bluez.Device1"
+DEVICE_PATH = re.compile(r"/org/bluez/hci[0-9]+/dev_(?:[0-9A-Fa-f]{2}_){5}[0-9A-Fa-f]{2}")
+TIMEOUT_MS = 120_000
+
+AGENT_XML = """
+<node>
+  <interface name="org.bluez.Agent1">
+    <method name="Release"/>
+    <method name="RequestPinCode"><arg type="o" direction="in"/><arg type="s" direction="out"/></method>
+    <method name="DisplayPinCode"><arg type="o" direction="in"/><arg type="s" direction="in"/></method>
+    <method name="RequestPasskey"><arg type="o" direction="in"/><arg type="u" direction="out"/></method>
+    <method name="DisplayPasskey"><arg type="o" direction="in"/><arg type="u" direction="in"/><arg type="q" direction="in"/></method>
+    <method name="RequestConfirmation"><arg type="o" direction="in"/><arg type="u" direction="in"/></method>
+    <method name="RequestAuthorization"><arg type="o" direction="in"/></method>
+    <method name="AuthorizeService"><arg type="o" direction="in"/><arg type="s" direction="in"/></method>
+    <method name="Cancel"/>
+  </interface>
+</node>
+"""
+
+
+def emit(event, **fields):
+    print(json.dumps({"event": event, **fields}, ensure_ascii=False), flush=True)
+
+
+class Pairing:
+    def __init__(self, connection, device_path, owner):
+        self.connection = connection
+        self.device_path = device_path
+        self.owner = owner
+        self.loop = GLib.MainLoop()
+        self.pending = None
+        self.buffer = bytearray()
+        self.exit_code = 1
+        self.cancelled = False
+
+    def reject_prompt(self, name="Canceled"):
+        if self.pending:
+            _, invocation = self.pending
+            self.pending = None
+            invocation.return_dbus_error(f"org.bluez.Error.{name}", "Pareamento cancelado.")
+
+    def agent_method(self, _connection, sender, _path, _interface, method, parameters, invocation):
+        arguments = parameters.unpack()
+        if sender != self.owner or (arguments and arguments[0] != self.device_path):
+            invocation.return_dbus_error("org.bluez.Error.Rejected", "Dispositivo fora desta sessão.")
+            return
+        if method in ("Cancel", "Release"):
+            self.reject_prompt()
+            invocation.return_value(None)
+            emit("status", message="Aguardando o dispositivo…")
+            return
+        if method == "DisplayPinCode":
+            emit("status", message=f"Digite {arguments[1]} no dispositivo e pressione Enter.")
+            invocation.return_value(None)
+            return
+        if method == "DisplayPasskey":
+            code, entered = arguments[1:]
+            emit("status", message=f"Digite {code:06d} no dispositivo e pressione Enter ({entered}/6).")
+            invocation.return_value(None)
+            return
+
+        self.reject_prompt()
+        self.pending = (method, invocation)
+        if method == "RequestPinCode":
+            emit("prompt", kind="pin", message="Informe o PIN exibido pelo dispositivo.")
+        elif method == "RequestPasskey":
+            emit("prompt", kind="passkey", message="Informe o código numérico do dispositivo.")
+        elif method == "RequestConfirmation":
+            emit("prompt", kind="confirm", message=f"O dispositivo mostra o mesmo código ({arguments[1]:06d})?")
+        elif method == "RequestAuthorization":
+            emit("prompt", kind="confirm", message="Autorizar o pareamento com este dispositivo?")
+        elif method == "AuthorizeService":
+            emit("prompt", kind="confirm", message="Permitir a conexão solicitada por este dispositivo?")
+        else:
+            self.reject_prompt("Rejected")
+
+    def input_event(self, data):
+        if not isinstance(data, dict):
+            return
+        if data.get("cancel") is True:
+            self.cancel()
+            return
+        if not self.pending:
+            return
+
+        method, invocation = self.pending
+        if data.get("accept") is False:
+            self.reject_prompt("Rejected")
+            return
+        if data.get("accept") is not True:
+            return
+        value = data.get("value", "")
+        signature = None
+        if method == "RequestPinCode":
+            if not isinstance(value, str) or not re.fullmatch(r"[A-Za-z0-9]{1,16}", value):
+                emit("prompt", kind="pin", message="O PIN precisa de 1 a 16 letras ou números.")
+                return
+            signature = GLib.Variant("(s)", (value,))
+        elif method == "RequestPasskey":
+            if not isinstance(value, str) or not re.fullmatch(r"[0-9]{1,6}", value):
+                emit("prompt", kind="passkey", message="Informe um código de até seis dígitos.")
+                return
+            signature = GLib.Variant("(u)", (int(value),))
+
+        self.pending = None
+        invocation.return_value(signature)
+        emit("status", message="Aguardando o dispositivo…")
+
+    def read_input(self, descriptor, _condition):
+        chunk = os.read(descriptor, 4096)
+        if not chunk:
+            self.reject_prompt()
+            self.loop.quit()
+            return GLib.SOURCE_REMOVE
+        self.buffer.extend(chunk)
+        while b"\n" in self.buffer:
+            line, rest = self.buffer.split(b"\n", 1)
+            self.buffer = bytearray(rest)
+            try:
+                self.input_event(json.loads(line))
+            except (ValueError, UnicodeError):
+                continue
+        if len(self.buffer) > 4096:
+            self.buffer.clear()
+        return GLib.SOURCE_CONTINUE
+
+    def cancel(self):
+        if self.cancelled:
+            return
+        self.cancelled = True
+        self.reject_prompt()
+        self.connection.call(
+            SERVICE, self.device_path, DEVICE_INTERFACE, "CancelPairing",
+            None, None, Gio.DBusCallFlags.NONE, 3000, None, None,
+        )
+
+    def pair_finished(self, connection, result):
+        self.reject_prompt()
+        try:
+            connection.call_finish(result)
+        except GLib.Error as error:
+            name = Gio.DBusError.get_remote_error(error)
+            messages = {
+                "org.bluez.Error.AuthenticationRejected": "O pareamento foi recusado.",
+                "org.bluez.Error.AuthenticationCanceled": "O pareamento foi cancelado.",
+                "org.bluez.Error.AuthenticationFailed": "A autenticação falhou. Confira o PIN.",
+                "org.bluez.Error.AuthenticationTimeout": "O dispositivo não respondeu a tempo.",
+                "org.bluez.Error.ConnectionAttemptFailed": "Não foi possível alcançar o dispositivo.",
+                "org.bluez.Error.InProgress": "Já existe um pareamento em andamento.",
+            }
+            message = "O pareamento foi cancelado." if self.cancelled else messages.get(
+                name, "Não foi possível parear. Confira se o dispositivo está no modo de pareamento."
+            )
+            if name != "org.bluez.Error.AlreadyExists":
+                emit("result", ok=False, message=message)
+                self.loop.quit()
+                return
+        self.exit_code = 0
+        emit("result", ok=True, message="Dispositivo pareado.")
+        self.loop.quit()
+
+    def run(self):
+        emit("status", message="Pareando…")
+        GLib.io_add_watch(sys.stdin.fileno(), GLib.PRIORITY_DEFAULT, GLib.IO_IN | GLib.IO_HUP, self.read_input)
+        self.connection.call(
+            SERVICE, self.device_path, DEVICE_INTERFACE, "Pair", None, None,
+            Gio.DBusCallFlags.NONE, TIMEOUT_MS, None, self.pair_finished,
+        )
+        self.loop.run()
+        return self.exit_code
+
+
+def main():
+    parser = argparse.ArgumentParser()
+    parser.add_argument("device")
+    args = parser.parse_args()
+    if not DEVICE_PATH.fullmatch(args.device):
+        parser.error("caminho D-Bus do dispositivo inválido")
+
+    try:
+        connection = Gio.bus_get_sync(Gio.BusType.SYSTEM)
+        owner, = connection.call_sync(
+            BUS_NAME, "/org/freedesktop/DBus", BUS_NAME, "GetNameOwner",
+            GLib.Variant("(s)", (SERVICE,)), GLib.VariantType.new("(s)"),
+            Gio.DBusCallFlags.NONE, 3000, None,
+        ).unpack()
+        agent = Pairing(connection, args.device, owner)
+        introspection = Gio.DBusNodeInfo.new_for_xml(AGENT_XML)
+        registration = connection.register_object(
+            AGENT_PATH, introspection.interfaces[0], agent.agent_method, None, None,
+        )
+        try:
+            connection.call_sync(
+                SERVICE, "/org/bluez", AGENT_MANAGER, "RegisterAgent",
+                GLib.Variant("(os)", (AGENT_PATH, "KeyboardDisplay")), None,
+                Gio.DBusCallFlags.NONE, 4000, None,
+            )
+            return agent.run()
+        finally:
+            connection.unregister_object(registration)
+    except GLib.Error:
+        emit("result", ok=False, message="BlueZ indisponível ou sem permissão para iniciar o pareamento.")
+        return 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())
