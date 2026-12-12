@@ -8,7 +8,7 @@ As preferências do desktop atual são a referência para a instalação nova do
 - **Desktop.** Manter os atalhos pessoais, a ordem da barra, workspaces por monitor, relógio mundial, previsão, lembretes e emojis pelo atalho. Os atalhos novos compartilhados entram em `bindings-local.lua`. O dock e o indicador de atualizações ficam desativados. O layout da barra é editado em QML. [Configuração da sessão](desktop-hyprland.md)
 - **Painéis.** Levar captura, clipboard, layout e brilho dos monitores, mixer e seletor de áudio, Wi-Fi e Bluetooth com pareamento, e modos rápidos. Manter a base de notificações. [Painéis da sessão](desktop-hyprland.md#configuração-da-barra-e-dos-painéis)
 - **Aparência.** Uma paleta embutida, Tokyo Night. A aplicação alcança terminal, compositor, Quickshell e adaptadores GTK/Qt. O desenho da tela de lock e do login será decidido depois de testar a sessão nova. [Temas](tema-e-mise.md)
-- **Aplicativos.** Ghostty, Chromium e Nautilus como escolhas de referência. Evince, imv, mpv e Neovim para os tipos indicados no guia de apps. Yazi continua disponível sob demanda. Python e Node vêm do pacman. Steam usa o perfil AMD de 32 bits. [Manifestos e associações](apps-arch.md)
+- **Aplicativos.** Ghostty, Chromium e Nautilus como escolhas de referência. GNOME Papers, imv, mpv e Neovim para os tipos indicados no guia de apps. Yazi continua disponível sob demanda. Python e Node vêm do pacman. Steam usa o perfil AMD de 32 bits. [Manifestos e associações](apps-arch.md)
 - **Skills.** Usar os nomes portáveis do módulo existente para migração, desktop, diagnóstico e apps Qt. [Skills](skills-codex.md)
 
 As perguntas abaixo são o registro anterior à decisão. Use o [guia da instalação](migracao-arch-cachyos.md) para seguir a seleção acima.

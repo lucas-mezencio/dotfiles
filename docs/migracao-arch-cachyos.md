@@ -74,7 +74,7 @@ O módulo Stow `quickshell` inicia uma instância por sessão via systemd de usu
 
 ## 5. Programas e padrões sob demanda
 
-- **Confirmados.** Ghostty, Chromium, Nautilus, Evince, imv, mpv e ferramentas de trabalho e runtime no manifesto. Steam fica no perfil AMD para jogos. Yazi, KiCad, FreeCAD e outros aplicativos podem ser instalados quando forem necessários.
+- **Confirmados.** Ghostty, Chromium, Nautilus, GNOME Papers, imv, mpv e ferramentas de trabalho e runtime no manifesto. Steam fica no perfil AMD para jogos. Yazi, KiCad, FreeCAD e outros aplicativos podem ser instalados quando forem necessários.
 - **Preferências.** O módulo Stow `desktop-apps` instala o utilitário `dotfiles-apps` para criar web apps e registrar associações XDG por categoria. A [lista exportada do pacman](../system/arch/packages/installed-2026-12-06.tsv) fica disponível para recuperar os demais programas.
 
 Rode `stow -n -v -t "$HOME" nome-do-modulo` antes de aplicar cada módulo em um usuário novo.

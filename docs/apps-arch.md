@@ -49,7 +49,7 @@ Escolha o padrão de cada categoria depois de instalar o aplicativo. As opções
 dotfiles-apps default browser chromium.desktop
 dotfiles-apps default terminal com.mitchellh.ghostty.desktop
 dotfiles-apps default files org.gnome.Nautilus.desktop
-dotfiles-apps default pdf org.gnome.Evince.desktop
+dotfiles-apps default pdf org.gnome.Papers.desktop
 dotfiles-apps default image imv.desktop
 dotfiles-apps default video mpv.desktop --mime video/avi
 dotfiles-apps default audio mpv.desktop
@@ -65,7 +65,7 @@ Se reutilizar o HOME atual, confira se existe um `hyprland-mimeapps.list` com en
 | Terminal | `ghostty` | `com.mitchellh.ghostty.desktop` | `xdg-terminals.list` |
 | Navegador | `chromium` | `chromium.desktop` | `text/html`, `x-scheme-handler/http`, `x-scheme-handler/https` |
 | Explorador gráfico | `nautilus` | `org.gnome.Nautilus.desktop` | `inode/directory` |
-| PDF | `evince` | `org.gnome.Evince.desktop` | `application/pdf` |
+| PDF | `papers` | `org.gnome.Papers.desktop` | `application/pdf` |
 | Imagens | `imv` | `imv.desktop` | `image/png`, `image/jpeg` |
 | Vídeo e áudio | `mpv` | `mpv.desktop` | `video/mp4`, `video/x-matroska`, `audio/mpeg`, `audio/flac` |
 | Editor de texto | `neovim` | `nvim.desktop` | `text/plain` |
